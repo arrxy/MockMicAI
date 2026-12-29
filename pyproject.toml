@@ -1,8 +1,15 @@
 [project]
-name = "mocmicai"
+name = "mockmicai"
 version = "0.1.0"
 requires-python = ">=3.14"
 dependencies = [
-    "fastapi>=0.170.2",
+    "alembic>=1.20.1",
+    "asyncpg>=0.32.0",
+    "dotenvy>=1.0.0",
+    "email-validator>=2.4.0",
+    "fastapi[standard]>=0.170.2",
+    "pwdlib[argon2]>=0.4.2",
+    "pydantic>=2.14.4",
+    "sqlalchemy[asyncio]==2.1.10",
     "uvicorn>=0.58.0",
 ]
