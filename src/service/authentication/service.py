@@ -1,12 +1,37 @@
 from asyncio import to_thread
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from hashlib import sha256
+from secrets import token_urlsafe
+from uuid import UUID, uuid4
 
 from pwdlib import PasswordHash
 
-from src.service.authentication.errors import InvalidPasswordError
-from src.service.authentication.repository import create_user_with_password
+from src.config import settings
+from src.service.authentication.errors import (
+    InvalidPasswordError,
+    InvalidCredentialsError,
+)
+from src.service.authentication.repository import (
+    create_auth_session,
+    create_user_with_password,
+    get_login_credentials,
+    rotate_refresh_token,
+)
 from src.service.user.models import User
+from src.service.authentication.tokens import issue_access_token
 
 password_hasher = PasswordHash.recommended()
+
+@dataclass(frozen=True)
+class LoginResult:
+    user_id: UUID
+    access_expires_at: datetime
+    refresh_expires_at: datetime
+    access_token: str = field(repr=False)
+    refresh_token: str = field(repr=False)
+
+dummy_password_hash = password_hasher.hash(token_urlsafe(32))
 
 async def register_user(
         *,
@@ -21,6 +46,73 @@ async def register_user(
         username=username,
         email=email,
         password_hash=password_hash,
+    )
+
+async def login_user(
+        *,
+        username: str | None = None,
+        email: str | None = None,
+        password: str,
+) -> LoginResult:
+    if (username is None) == (email is None):
+        raise InvalidCredentialsError("Either username or email must be provided.")
+
+    credentials = await get_login_credentials(username=username, email=email)
+    stored_hash = credentials.password_hash if credentials else None
+    password_matches = await to_thread(
+        password_hasher.verify,
+        password,
+        stored_hash or dummy_password_hash)
+    if credentials is None or stored_hash is None or not password_matches:
+        raise InvalidCredentialsError("Invalid credentials.")
+
+    user_id = credentials.user_id
+    session_id = uuid4()
+    refresh_token = f"{session_id}.{token_urlsafe(32)}"
+    refresh_expires_at = datetime.now(UTC) + settings.refresh_token_ttl
+    access_token, access_expires_at = issue_access_token(user_id, refresh_expires_at)
+
+    await create_auth_session(
+        session_id=session_id,
+        user_id=user_id,
+        token_hash=hash_refresh_token(refresh_token),
+        expires_at=refresh_expires_at,
+    )
+    return LoginResult(user_id, access_expires_at, refresh_expires_at, access_token, refresh_token)
+
+
+def hash_refresh_token(token: str) -> str:
+    return sha256(token.encode()).hexdigest()
+
+
+async def refresh_login(refresh_token: str) -> LoginResult:
+    session_part, separator, secret_part = refresh_token.partition(".")
+    if not separator or len(secret_part) != 43:
+        raise InvalidCredentialsError("Invalid refresh token.")
+
+    try:
+        session_id = UUID(session_part)
+    except ValueError as exc:
+        raise InvalidCredentialsError("Invalid refresh token.") from exc
+
+    replacement = f"{session_id}.{token_urlsafe(32)}"
+    auth_session = await rotate_refresh_token(
+        session_id=session_id,
+        old_hash=hash_refresh_token(refresh_token),
+        new_hash=hash_refresh_token(replacement),
+    )
+    if auth_session is None:
+        raise InvalidCredentialsError("Invalid refresh token.")
+
+    access_token, access_expires_at = issue_access_token(
+        auth_session.user_id, auth_session.expires_at
+    )
+    return LoginResult(
+        user_id=auth_session.user_id,
+        access_expires_at=access_expires_at,
+        refresh_expires_at=auth_session.expires_at,
+        access_token=access_token,
+        refresh_token=replacement,
     )
 
 def password_minimum_requirement_validation(password: str) -> None:

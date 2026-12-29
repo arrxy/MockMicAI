@@ -3,3 +3,6 @@ class DuplicateAccountError(Exception):
 
 class InvalidPasswordError(ValueError):
     """The submitted password does not meet the password policy."""
+
+class InvalidCredentialsError(Exception):
+    """The submitted credentials are invalid."""

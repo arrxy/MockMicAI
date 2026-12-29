@@ -1,20 +1,15 @@
-import os
-
 from sqlalchemy import URL
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from dotenvy import load_env, read_file
-load_env(read_file(".env"))
-
-load_env(read_file(".env"))
+from src.config import settings
 
 database_url = URL.create(
     drivername="postgresql+asyncpg",
-    username=os.environ["PGUSER"],
-    password=os.getenv("PGPASSWORD"),
-    host=os.environ["PGHOST"],
-    port=int(os.environ["PGPORT"]),
-    database=os.environ["PGDATABASE"],
+    username=settings.pg_user,
+    password=settings.pg_password,
+    host=settings.pg_host,
+    port=settings.pg_port,
+    database=settings.pg_database,
 )
 
 engine = create_async_engine(database_url, pool_pre_ping=True)
