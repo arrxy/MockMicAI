@@ -1,0 +1,50 @@
+# MockMicAI project context
+
+## Product
+
+MockMicAI is a voice agent for data structures and algorithms mock interviews. The candidate explains an approach aloud, gets one focused follow-up or progressively stronger hints, and receives feedback at the end. Keep the initial scope to DSA. Each problem should have a private rubric with a reference solution, accepted alternatives, common mistakes, edge cases, and a hint ladder.
+
+## Repository and workflow
+
+- This repository is the FastAPI backend. A separate Next.js and TypeScript frontend is planned.
+- Preserve the learning workflow. When the user asks how something works or asks for steps, give one runnable increment at a time and explain what each layer does. When the user asks for edits, keep them scoped to the requested increment.
+- Keep `main.py` as the server entry point. Assemble routers and middleware in `src/application.py`. Use `src/lifespan.py` for startup and shutdown.
+- Keep code together by feature under `src/service/`. Routers handle HTTP requests and responses, services implement business rules, and repositories own SQLAlchemy queries and transaction handling.
+- Use `uv`, Python 3.14, SQLAlchemy 2.x with `asyncpg`, Alembic, and local Postgres for development. The package lock and `pyproject.toml` define exact versions.
+- All backend environment reads go through `src/config.py`. It loads the repository's `.env` with dotenvy and gives process variables precedence. Document public setting names in `.env.example`. Keep credentials and signing secrets in local or deployment configuration.
+
+## Local development
+
+```sh
+uv sync --locked
+uv run alembic current
+uv run alembic upgrade head
+uv run uvicorn main:app --reload
+```
+
+Use `uv run alembic revision --autogenerate -m "describe change"` for intentional schema changes, and review the generated revision before upgrading. The startup check runs `SELECT 1`. The local database is `mockmicai`, with application tables in the `public` schema. The interactive API docs are at `http://127.0.0.1:8000/docs`.
+
+## Implemented authentication
+
+- `POST /auth/register` creates the user profile and Argon2 password credentials in one transaction. The application uses `username` or `email` for password login. The old `login_id` column was removed through a migration. `users.id` is the internal UUID.
+- `POST /auth/login` sets an `access_token` JWT cookie and an opaque `refresh_token` cookie. Both are HttpOnly. The cookies use Secure outside local development, and the access JWT includes the user ID in `sub`. Verify the signature, issuer, audience, and expiry locally.
+- `POST /auth/refresh` reads the refresh cookie and requires `X-CSRF-Protection: 1`. Each successful refresh issues a new access JWT and rotates the refresh token. The replacement refresh token keeps the original session deadline.
+- `ACCESS_TOKEN_TTL_MINUTES` defaults to 5 and `REFRESH_TOKEN_TTL_DAYS` defaults to 7. Access JWT expiry is capped at the refresh deadline. Postgres stores the current refresh token hash in `auth_sessions` and spent hashes in `used_refresh_tokens`. Reusing a spent token revokes that refresh session.
+- HTTP auth middleware verifies the access cookie and sets `request.state.user_id`. `GET /auth/me` uses `CurrentUser` to load the signed-in account and return its `user_id` and `role`.
+- For browser calls across frontend and backend origins, configure `FRONTEND_ORIGIN` and send `credentials: "include"`. The frontend should send one refresh request at a time, retry the protected request after a successful refresh, and clear its signed-in state if refresh is rejected.
+- Google sign-in is planned. The auth model has `google_sub` for the verified Google account identifier. The Google sign-in callback is still pending.
+
+## Implemented authorization
+
+- `users.role` is required and accepts `user` or `admin`. The migration assigns `user` to existing accounts, and public registration uses the same default. A database operator can promote a specific account with `UPDATE users SET role = 'admin' WHERE id = '<user UUID>';`.
+- Use `CurrentUser` on routes available to any signed-in account. Add `Depends(require_roles(UserRole.ADMIN))` or `Depends(require_roles(UserRole.USER))` to a route or an entire router to restrict access. Pass both roles to explicitly allow both. Each role check reads the account from Postgres through `CurrentUser`, so a role change takes effect on the next request with the existing access cookie.
+- Authentication failures return `401`. A signed-in account with a role outside the allowed list receives `403`. Check interview ownership separately before returning data or allowing voice setup.
+
+## Planned interview flow
+
+- REST handles question browsing, interview start and finish, transcript history, feedback, and WebRTC signaling. WebRTC carries live audio between one candidate and the interviewer. A self-built Python peer using `aiortc` was discussed for this connection.
+- Keep a durable interview record in Postgres and a separate live voice connection. Store finalized chat text as ordered messages linked to the interview.
+- The proposed low-cost pipeline is Whisper Large V3 Turbo on Groq for transcription, GPT-OSS 20B on Groq for reasoning, and Kokoro-82M on DeepInfra for speech. Treat these as baseline choices to evaluate during implementation.
+- The question, interview, transcript, voice, and evaluation packages are scaffolds. A useful next milestone is one question, one interview, and one spoken turn saved to Postgres. Check the live code before assuming an endpoint or integration exists.
+
+When a task changes architecture or completes a milestone, update the relevant section here so future project chats have current context.

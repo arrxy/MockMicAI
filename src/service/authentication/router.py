@@ -1,12 +1,10 @@
-from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Cookie, Header, HTTPException, Response, status
-from fastapi.params import Depends
-from jwt.exceptions import InvalidTokenError
 from pydantic import BaseModel, EmailStr, Field, SecretStr
 
 from src.config import settings
+from src.service.authentication.authorization import CurrentUser
 from src.service.authentication.errors import (
     DuplicateAccountError,
     InvalidPasswordError,
@@ -18,9 +16,7 @@ from src.service.authentication.service import (
     refresh_login,
     register_user,
 )
-from src.service.authentication.middleware import (
-    require_user_id
-)
+from src.service.user.models import UserRole
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
 
@@ -43,6 +39,11 @@ class LoginRequest(BaseModel):
 
 class LoginResponse(BaseModel):
     user_id: UUID
+
+
+class MeResponse(LoginResponse):
+    role: UserRole
+
 
 @router.post(
     "/register",
@@ -111,11 +112,9 @@ async def refresh(
     return LoginResponse(user_id=result.user_id)
 
 
-@router.get("/me", response_model=LoginResponse)
-async def me(
-        user_id: Annotated[UUID, Depends(require_user_id)],
-) -> LoginResponse:
-    return LoginResponse(user_id=user_id)
+@router.get("/me", response_model=MeResponse)
+async def me(user: CurrentUser) -> MeResponse:
+    return MeResponse(user_id=user.id, role=user.role)
 
 
 def set_auth_cookies(response: Response, result: LoginResult) -> None:
