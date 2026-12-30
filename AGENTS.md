@@ -37,7 +37,8 @@ Use `uv run alembic revision --autogenerate -m "describe change"` for intentiona
 ## Implemented authorization
 
 - `users.role` is required and accepts `user` or `admin`. The migration assigns `user` to existing accounts, and public registration uses the same default. A database operator can promote a specific account with `UPDATE users SET role = 'admin' WHERE id = '<user UUID>';`.
-- Use `CurrentUser` on routes available to any signed-in account. Add `Depends(require_roles(UserRole.ADMIN))` or `Depends(require_roles(UserRole.USER))` to a route or an entire router to restrict access. Pass both roles to explicitly allow both. Each role check reads the account from Postgres through `CurrentUser`, so a role change takes effect on the next request with the existing access cookie.
+- Import `role_checked_route` from `src.service.authentication.middleware`. Use `APIRouter(route_class=role_checked_route(UserRole.ADMIN))` for admin-only routes, `role_checked_route(UserRole.USER)` for user-only routes, or pass both roles for shared routes. The role middleware runs after route matching and before the endpoint handler. `GET /auth/me` uses the shared policy. Registration, login, and refresh remain on the public auth router.
+- Use `CurrentUser` to access the signed-in account inside an endpoint. `Depends(require_roles(...))` also supports checks on individual routes. The middleware and dependencies share the account from Postgres for the duration of one request, so a role change takes effect on the next request with the existing access cookie.
 - Authentication failures return `401`. A signed-in account with a role outside the allowed list receives `403`. Check interview ownership separately before returning data or allowing voice setup.
 
 ## Planned interview flow

@@ -10,6 +10,7 @@ from src.service.authentication.errors import (
     InvalidPasswordError,
     InvalidCredentialsError,
 )
+from src.service.authentication.middleware import role_checked_route
 from src.service.authentication.service import (
     LoginResult,
     login_user,
@@ -19,6 +20,7 @@ from src.service.authentication.service import (
 from src.service.user.models import UserRole
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
+signed_in_router = APIRouter(route_class=role_checked_route(UserRole.USER, UserRole.ADMIN))
 
 
 class RegisterRequest(BaseModel):
@@ -112,9 +114,12 @@ async def refresh(
     return LoginResponse(user_id=result.user_id)
 
 
-@router.get("/me", response_model=MeResponse)
+@signed_in_router.get("/me", response_model=MeResponse)
 async def me(user: CurrentUser) -> MeResponse:
     return MeResponse(user_id=user.id, role=user.role)
+
+
+router.include_router(signed_in_router)
 
 
 def set_auth_cookies(response: Response, result: LoginResult) -> None:
