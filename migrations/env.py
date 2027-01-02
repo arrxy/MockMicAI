@@ -9,6 +9,7 @@ from alembic import context
 from src.db.base import Base
 from src.db.connection import database_url, engine
 from src.service.authentication.models import UserAuth
+from src.service.question.models import Question, QuestionRubric, Topic
 from src.service.user.models import User
 
 # this is the Alembic Config object, which provides

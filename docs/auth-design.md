@@ -1,0 +1,174 @@
+# MockMicAI auth service design
+
+This design covers password registration, login, protected requests, and refresh-token rotation in the current FastAPI backend. The browser flow describes the contract for the planned frontend. Google sign-in and the session changes from the sketch are design proposals.
+
+## High-level design
+
+```mermaid
+flowchart TB
+    Browser(["Browser"])
+
+    subgraph FastAPI["MockMicAI FastAPI backend"]
+        Login["Register or sign in<br/>Argon2 password credentials"]
+        Access{"Access JWT and role checks"}
+        Refresh["Refresh session<br/>Check CSRF header and rotate refresh token"]
+    end
+
+    Response(["Protected response"])
+    Denied(["403 · Access denied"])
+    SignIn(["Prompt for sign-in"])
+    DB[("PostgreSQL<br/>Accounts · Credentials<br/>Refresh sessions · Spent token hashes")]
+
+    Browser -->|"Credentials"| Login
+    Login -->|"Login sets HttpOnly cookies"| Browser
+    Browser -->|"Protected request with access cookie"| Access
+    Access -->|"Allowed"| Response
+    Access -->|"Role denied"| Denied
+    Access -->|"401 · Browser sends refresh request"| Refresh
+    Refresh -->|"New cookies · Browser retries once"| Browser
+    Refresh -->|"Refresh rejected"| SignIn
+    FastAPI -->|"Read and write through repositories"| DB
+```
+
+FastAPI verifies the access JWT locally, then loads the account for protected routes that use role checks. PostgreSQL holds the durable refresh-session state.
+
+## Table relationships
+
+```mermaid
+erDiagram
+    USERS ||--o| USER_AUTH : has
+    USERS ||--o{ AUTH_SESSIONS : opens
+    AUTH_SESSIONS ||--o{ USED_REFRESH_TOKENS : records
+
+    USERS {
+        uuid id PK
+        varchar username UK
+        varchar email UK
+        varchar role "user or admin"
+        timestamptz created_at
+    }
+
+    USER_AUTH {
+        uuid user_id PK, FK
+        varchar password_hash "Argon2, nullable"
+        varchar google_sub UK "Nullable Google account ID"
+    }
+
+    AUTH_SESSIONS {
+        uuid session_id PK
+        uuid user_id FK
+        varchar session_token_hash "Current refresh-token hash"
+        timestamptz created_at
+        timestamptz expires_at
+        timestamptz revoked_at "Nullable"
+    }
+
+    USED_REFRESH_TOKENS {
+        uuid session_id PK, FK
+        varchar token_hash PK
+    }
+```
+
+Mermaid uses uppercase entity labels for the actual tables `users`, `user_auth`, `auth_sessions`, and `used_refresh_tokens`.
+
+| Table | Rules the code relies on |
+| --- | --- |
+| `users` | The UUID is the internal account identifier. Username and email are each unique. Public registration creates a `user` role. |
+| `user_auth` | `user_id` is both the primary key and a foreign key to `users.id`. At least one of `password_hash` or `google_sub` must be present. Password registration creates the profile and credential row in one transaction. |
+| `auth_sessions` | Each successful password login creates its own session. The row stores the current refresh-token hash, a fixed expiry, and optional revocation time. |
+| `used_refresh_tokens` | The primary key is `(session_id, token_hash)`. Each successful rotation adds the previous hash. The foreign key cascades when its session is deleted. |
+
+## Registration and login
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Browser
+    participant A as FastAPI Auth
+    participant P as PostgreSQL
+
+    B->>A: POST /auth/register with username, email, password
+    A->>A: Validate input and hash password with Argon2
+    A->>P: Insert users and user_auth in one transaction
+    P-->>A: Account created
+    A-->>B: 201 with user_id, username, email
+
+    B->>A: POST /auth/login with username or email, and password
+    A->>P: Load account credentials
+    A->>A: Verify password and generate tokens
+    A->>P: Create auth_sessions row with refresh hash and deadline
+    P-->>A: Commit session
+    A-->>B: 200 with user_id and two HttpOnly cookies
+```
+
+Registration returns `409` when the account identifier already exists and `422` for validation errors. Login returns `401` for invalid credentials. Registration and login are separate requests.
+
+## Protected request and refresh
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant B as Browser
+    participant A as FastAPI Auth
+    participant P as PostgreSQL
+
+    B->>A: GET /auth/me with access cookie
+    A->>A: Verify JWT signature, issuer, audience and expiry
+    alt Valid access JWT
+        A->>P: Look up account using UUID from JWT sub
+        P-->>A: Account and current role, if found
+        A-->>B: 200 with user_id and role, or 401 if missing
+    else Missing or invalid access JWT
+        A-->>B: 401
+        B->>A: POST /auth/refresh with refresh cookie and X-CSRF-Protection header
+        alt CSRF header missing or incorrect
+            A-->>B: 403
+        else Header and refresh cookie received
+            A->>P: Lock refresh session row and check the submitted token hash
+            alt Current token and active session
+                A->>P: Save spent hash and replace current hash in one transaction
+                P-->>A: Commit rotation with original expiry
+                A-->>B: 200 with replacement access and refresh cookies
+                B->>A: Retry GET /auth/me once
+            else Known spent token for an active session
+                A->>P: Revoke the refresh session and commit
+                A-->>B: 401
+            else Session expired or revoked, or token unknown
+                A-->>B: 401
+            end
+        else Refresh cookie missing
+            A-->>B: 401
+        end
+    end
+```
+
+- `GET /auth/me` permits both roles. Other routers can restrict roles and return `403` when the signed-in account lacks permission.
+- Refresh requires `X-CSRF-Protection: 1`. The client shares one in-flight refresh request across concurrent API calls, retries a protected request at most once, and clears signed-in state if refresh is rejected.
+- Refresh revocation blocks subsequent refresh requests for that session. An already issued access JWT remains usable until expiry if the account and role checks still pass.
+
+## Browser and token contract
+
+| | Access cookie | Refresh cookie |
+| --- | --- | --- |
+| Name | `access_token` | `refresh_token` |
+| Purpose | Authenticate protected requests | Renew the access JWT and rotate the refresh token |
+| Format | Signed JWT with the user UUID in `sub` | Opaque to the browser |
+| Default lifetime | 5 minutes, capped at the session deadline | 7 days from login, with the same deadline after rotation |
+| Cookie path | `/` | `/auth/refresh` |
+
+Both cookies are `HttpOnly` and `SameSite=Lax`. The backend sets `Secure` outside `ENVIRONMENT=development`. For browser calls from a separate frontend origin, configure `FRONTEND_ORIGIN` and use `credentials: "include"`.
+
+## Sketch decisions before coding
+
+| Design area | Current backend | Sketch proposal |
+| --- | --- | --- |
+| Google sign-in | The schema has a nullable, unique `google_sub`. | Add Google sign-in and link the verified Google account ID to the internal user UUID. |
+| Active sessions | Each login opens a session in PostgreSQL. A user can have several concurrent sessions. | Keep one active session per user and cache its ID and status in Redis. Decide which store enforces the rule. |
+| Access JWT | Identifies the user via `sub`. Protected requests verify the JWT and consult the account for role checks. | Add the session ID. Decide whether replacing a session immediately invalidates its existing access JWTs. |
+| Expiry and retention | The refresh session defaults to 7 days. Spent hashes have no independent TTL column. | Use a 30-day session and 7-day spent-token retention. Decide how long replay detection should remain effective before choosing the retention policy. |
+| Session metadata | Session ID, user ID, current hash, creation, expiry, and revocation. | Consider IP, device, browser, time zone, and update time. |
+
+## Handoff checks
+
+Before asking a coding agent to modify auth, select the specific proposal or client flow to implement and treat the current contract above as the baseline. Verify that registration saves both rows atomically, login accepts one identifier, refresh rotation keeps the original deadline, reuse of a spent token revokes that session, and protected routes distinguish authentication failure from insufficient role.
+

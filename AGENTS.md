@@ -41,11 +41,23 @@ Use `uv run alembic revision --autogenerate -m "describe change"` for intentiona
 - Use `CurrentUser` to access the signed-in account inside an endpoint. `Depends(require_roles(...))` also supports checks on individual routes. The middleware and dependencies share the account from Postgres for the duration of one request, so a role change takes effect on the next request with the existing access cookie.
 - Authentication failures return `401`. A signed-in account with a role outside the allowed list receives `403`. Check interview ownership separately before returning data or allowing voice setup.
 
+## Implemented question service
+
+- `POST /questions` lets an admin create and publish a DSA question. The request includes the Markdown-capable prompt, difficulty, examples, constraints, topic slugs, and a private rubric. The service validates the question and rubric before saving them with the topic links in one transaction.
+- `GET /questions/{question_id}` returns the published question's candidate-facing fields. `GET /questions` returns summaries with `q`, `interview_type`, `difficulty`, `topic`, `limit`, and `offset` filters. Both roles can use these read endpoints.
+- `questions` holds the shared fields and type-specific `details` as JSONB. `question_rubrics` stores private JSONB content keyed by `question_id`. DSA is the only supported type. Add validation for question details and rubric content when introducing LLD, HLD, or ML.
+- Topic slugs are stable identifiers shared through `topics` and `question_topics`. The repository links topics and writes their searchable text in the same transaction. The generated PostgreSQL search vector weights the title, topic text, and prompt in that order and uses a GIN index.
+
+## Later TO-DO
+
+- **3. Semantic retrieval and reranking.** Store embeddings derived from candidate-facing question fields in `question_embeddings` using pgvector. Combine keyword and vector results and measure recall, top-result relevance, and latency. Benchmark HNSW, ParadeDB BM25, ColBERT, and MonoT5 where the measurements justify them.
+- **4. Practice recommendations from interview feedback.** Record a topic ID and a short evidence note for each observed skill gap. Use those signals to retrieve relevant questions and tutorials and explain each recommendation.
+
 ## Planned interview flow
 
 - REST handles question browsing, interview start and finish, transcript history, feedback, and WebRTC signaling. WebRTC carries live audio between one candidate and the interviewer. A self-built Python peer using `aiortc` was discussed for this connection.
 - Keep a durable interview record in Postgres and a separate live voice connection. Store finalized chat text as ordered messages linked to the interview.
 - The proposed low-cost pipeline is Whisper Large V3 Turbo on Groq for transcription, GPT-OSS 20B on Groq for reasoning, and Kokoro-82M on DeepInfra for speech. Treat these as baseline choices to evaluate during implementation.
-- The question, interview, transcript, voice, and evaluation packages are scaffolds. A useful next milestone is one question, one interview, and one spoken turn saved to Postgres. Check the live code before assuming an endpoint or integration exists.
+- The interview, transcript, voice, and evaluation packages are scaffolds. The next milestone is starting an interview from a published `question_id` and saving one spoken turn to Postgres.
 
 When a task changes architecture or completes a milestone, update the relevant section here so future project chats have current context.
