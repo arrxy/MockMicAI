@@ -21,6 +21,11 @@ class Settings:
     frontend_origin: str | None
     access_token_ttl: timedelta
     refresh_token_ttl: timedelta
+    openai_api_key: str | None = field(repr=False)
+    rerank_enabled: bool
+    google_client_id: str | None
+    google_client_secret: str | None = field(repr=False)
+    google_redirect_uri: str | None
 
     @property
     def secure_cookies(self) -> bool:
@@ -36,6 +41,12 @@ def positive_int(value: str, name: str) -> int:
     if number <= 0:
         raise ValueError(message)
     return number
+
+
+def boolean(value: str, name: str) -> bool:
+    if value.lower() not in ("true", "false"):
+        raise ValueError(f"{name} must be true or false.")
+    return value.lower() == "true"
 
 
 def load_settings() -> Settings:
@@ -60,6 +71,11 @@ def load_settings() -> Settings:
                 values.get("REFRESH_TOKEN_TTL_DAYS", "7"), "REFRESH_TOKEN_TTL_DAYS"
             )
         ),
+        openai_api_key=values.get("OPENAI_API_KEY") or None,
+        rerank_enabled=boolean(values.get("RERANK_ENABLED", "true"), "RERANK_ENABLED"),
+        google_client_id=values.get("GOOGLE_CLIENT_ID") or None,
+        google_client_secret=values.get("GOOGLE_CLIENT_SECRET") or None,
+        google_redirect_uri=values.get("GOOGLE_REDIRECT_URI") or None,
     )
 
 

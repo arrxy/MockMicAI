@@ -1,7 +1,7 @@
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, status
 
 from src.service.authentication.middleware import role_checked_route
 from src.service.question.schemas import (
@@ -11,6 +11,7 @@ from src.service.question.schemas import (
     QuestionFilters,
     QuestionPage,
 )
+from src.service.question.search import refresh_embeddings
 from src.service.question.service import browse_questions, create_question, get_question
 from src.service.user.models import UserRole
 
@@ -23,8 +24,10 @@ catalog_router = APIRouter(
 
 
 @admin_router.post("", status_code=status.HTTP_201_CREATED)
-async def create(data: CreateQuestionRequest) -> CreateQuestionResponse:
-    return CreateQuestionResponse(question_id=await create_question(data))
+async def create(data: CreateQuestionRequest, background: BackgroundTasks) -> CreateQuestionResponse:
+    question_id = await create_question(data)
+    background.add_task(refresh_embeddings)
+    return CreateQuestionResponse(question_id=question_id)
 
 
 @catalog_router.get("")

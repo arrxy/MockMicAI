@@ -2,7 +2,7 @@ from asyncio import to_thread
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from hashlib import sha256
-from secrets import token_urlsafe
+from secrets import token_hex, token_urlsafe
 from uuid import UUID, uuid4
 
 from pwdlib import PasswordHash
@@ -12,13 +12,16 @@ from src.service.authentication.errors import (
     InvalidPasswordError,
     InvalidCredentialsError,
 )
+from src.service.authentication.google import exchange_code
 from src.service.authentication.repository import (
     create_auth_session,
+    create_google_user,
     create_user_with_password,
+    get_google_user,
     get_login_credentials,
     rotate_refresh_token,
 )
-from src.service.user.models import User
+from src.service.user.models import User, UserRole
 from src.service.authentication.tokens import issue_access_token
 
 password_hasher = PasswordHash.recommended()
@@ -66,14 +69,31 @@ async def login_user(
     if credentials is None or stored_hash is None or not password_matches:
         raise InvalidCredentialsError("Invalid credentials.")
 
-    user_id = credentials.user_id
+    return await open_session(credentials.user_id, credentials.user.role)
+
+
+async def login_with_google(code: str, verifier: str) -> LoginResult:
+    identity = await exchange_code(code, verifier)
+    user = await get_google_user(identity.sub)
+    if user is None:
+        # An existing password account with this email is not linked automatically:
+        # registration never verified that its owner controls the address.
+        user = await create_google_user(
+            username=f"{identity.email.partition('@')[0][:37]}-{token_hex(6)}",
+            email=identity.email,
+            google_sub=identity.sub,
+        )
+    return await open_session(user.id, user.role)
+
+
+async def open_session(user_id: UUID, role: UserRole) -> LoginResult:
     session_id = uuid4()
     refresh_token = f"{session_id}.{token_urlsafe(32)}"
     refresh_expires_at = datetime.now(UTC) + settings.refresh_token_ttl
     access_token, access_expires_at = issue_access_token(
         user_id=user_id,
         session_id=session_id,
-        role=credentials.user.role,
+        role=role,
         refresh_expires_at=refresh_expires_at,
     )
 

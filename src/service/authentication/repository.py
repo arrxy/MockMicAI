@@ -9,7 +9,7 @@ from sqlalchemy.orm import contains_eager, joinedload
 from src.db.connection import SessionLocal
 from src.service.authentication.errors import DuplicateAccountError
 from src.service.authentication.models import AuthSession, UsedRefreshToken, UserAuth
-from src.service.user.models import User
+from src.service.user.models import User, UserRole
 
 async def create_user_with_password(
         *,
@@ -44,6 +44,28 @@ async def get_login_credentials(
 
     async with SessionLocal() as session:
         return await session.scalar(statement)
+
+
+async def get_google_user(google_sub: str) -> User | None:
+    statement = select(User).join(UserAuth).where(UserAuth.google_sub == google_sub)
+    async with SessionLocal() as session:
+        return await session.scalar(statement)
+
+
+async def create_google_user(*, username: str, email: str, google_sub: str) -> User:
+    user = User(username=username, email=email, role=UserRole.USER)
+    try:
+        async with SessionLocal.begin() as session:
+            session.add(UserAuth(user=user, google_sub=google_sub))
+    except IntegrityError as exc:
+        if getattr(exc.orig, "sqlstate", None) != "23505":
+            raise
+        # A concurrent callback may have just created this Google account.
+        existing = await get_google_user(google_sub)
+        if existing is not None:
+            return existing
+        raise DuplicateAccountError("An account already uses that email.") from exc
+    return user
 
 
 async def create_auth_session(

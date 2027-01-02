@@ -2,6 +2,7 @@ from datetime import datetime
 from enum import StrEnum
 from uuid import UUID, uuid4
 
+from pgvector.sqlalchemy import VECTOR
 from sqlalchemy import Column, Computed, DateTime, ForeignKey, Index, String, Table, Text, Uuid, func
 from sqlalchemy import Enum as SqlEnum
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR
@@ -100,3 +101,13 @@ class QuestionRubric(Base):
     content: Mapped[dict] = mapped_column(JSONB)
 
     question: Mapped[Question] = relationship()
+
+
+class QuestionEmbedding(Base):
+    __tablename__ = "question_embeddings"
+
+    question_id: Mapped[UUID] = mapped_column(
+        Uuid(), ForeignKey("questions.id", ondelete="CASCADE"), primary_key=True
+    )
+    model: Mapped[str] = mapped_column(Text)
+    embedding: Mapped[list[float]] = mapped_column(VECTOR(1536))

@@ -1,6 +1,6 @@
 # MockMicAI auth service design
 
-This design covers password registration, login, protected requests, and refresh-token rotation in the current FastAPI backend. The browser flow describes the contract for the planned frontend. Google sign-in and the session changes from the sketch are design proposals.
+This design covers password registration, login, Google sign-in, protected requests, and refresh-token rotation in the current FastAPI backend. The browser flow describes the contract for the planned frontend. The session changes from the sketch are design proposals.
 
 ## High-level design
 
@@ -104,6 +104,16 @@ sequenceDiagram
 
 Registration returns `409` when the account identifier already exists and `422` for validation errors. Login returns `401` for invalid credentials. Registration and login are separate requests.
 
+## Google sign-in
+
+1. The browser opens `GET /auth/google/login`. The backend sets a 10-minute HttpOnly `google_oauth` cookie holding the state and PKCE verifier, then redirects to Google.
+2. Google redirects to `GET /auth/google/callback`. The backend checks the state, exchanges the code over TLS, and validates the ID token's issuer, audience, expiry, and verified email.
+3. The backend finds the account by `google_sub`, or creates a `user` account with a generated username. It opens a normal refresh session, sets both auth cookies, and redirects to `FRONTEND_ORIGIN`, or `/docs` when that is unset.
+
+If the email already belongs to another account, the callback returns `409`. Accounts are not linked by email because password registration does not verify address ownership. A bad state returns `400`, a failed or cancelled sign-in returns `401`, and missing configuration returns `503`.
+
+Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and `GOOGLE_REDIRECT_URI`. Register the same redirect URI with Google.
+
 ## Protected request and refresh
 
 ```mermaid
@@ -175,7 +185,7 @@ The JWT also carries `iat`, `iss`, and `aud`. Protected routes read the user ID 
 
 | Design area | Current backend | Sketch proposal |
 | --- | --- | --- |
-| Google sign-in | The schema has a nullable, unique `google_sub`. | Add Google sign-in and link the verified Google account ID to the internal user UUID. |
+| Google account linking | Google sign-in creates a separate account and rejects an email already in use. | Let a signed-in password user link a Google account. |
 | Active sessions | Each login opens a session in PostgreSQL. A user can have several concurrent sessions. | Keep one active session per user and cache its ID and status in Redis. Decide which store enforces the rule. |
 | Access JWT | Includes `session_id` and `role`. Protected routes verify the JWT and use its signed role. | Decide whether replacing a session should immediately invalidate its existing access JWTs. |
 | Expiry and retention | The refresh session defaults to 7 days. Spent hashes have no independent TTL column. | Use a 30-day session and 7-day spent-token retention. Decide how long replay detection should remain effective before choosing the retention policy. |

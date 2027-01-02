@@ -2,8 +2,8 @@
 
 This design covers publishing DSA questions, browsing the published catalog, and reading question details in the FastAPI backend. The browser flows describe the API contract for the planned frontend.
 
-- **Implemented.** Admins can publish a question with a private rubric. Signed-in users and admins can browse and search the catalog and read published question details.
-- **Proposed.** Combine BM25 and semantic retrieval, merge candidates with reciprocal rank fusion, and rerank the shortlist with ColBERT. A future interview flow can start from a published question ID and load the rubric on the server.
+- **Implemented.** Admins can publish a question with a private rubric. Signed-in users and admins can browse and search the catalog and read published question details. With `OPENAI_API_KEY` set, search combines BM25 and semantic retrieval, merges candidates with reciprocal rank fusion, and reranks the shortlist with ColBERT.
+- **Proposed.** A future interview flow can start from a published question ID and load the rubric on the server.
 - **Open.** Tune search cutoffs and decide whether to add metadata enrichment. Decide how question edits, rubric revisions, and repeated publish requests should behave.
 
 ## High-level design
@@ -84,7 +84,7 @@ The diagram shows the four tables created by Alembic revision `44fb93ac2a16`. Ea
 | `topics` | The slug is the stable identity. Creating a question inserts any missing slugs and reuses existing rows. |
 | `question_topics` | The composite key prevents duplicate links. The links form a many-to-many relationship. Deleting a question cascades to its links. The index on `(topic_slug, question_id)` supports filtering by topic. |
 
-**Proposed schema change.** Add `question_embeddings` using pgvector, keyed to `questions.id`. The initial design stores one `vector(1536)` per question with its model identifier. Generate vectors from candidate-facing fields with `text-embedding-3-small`. Start with exact cosine search and decide how to backfill a replacement model before introducing model versions.
+**Embeddings.** Revision `8b2e6f0c91d4` adds `question_embeddings` using pgvector, keyed to `questions.id`. It stores one `vector(1536)` per question with its model identifier. Vectors come from candidate-facing fields and `text-embedding-3-small`. Search uses exact cosine distance. Decide how to backfill a replacement model before introducing model versions.
 
 ## Authorization and browser retry
 
@@ -211,9 +211,9 @@ sequenceDiagram
 
 With a nonempty `q`, PostgreSQL matches `search_vector @@ websearch_to_tsquery('english', q)` and sorts by `ts_rank` descending. The stored vector uses weight A for title, B for topic text, and C for prompt. `ix_questions_search_vector` supports term matching with GIN. The topic filter matches `question_topics.topic_slug` in the same SQL statement. Browse orders by `created_at DESC, id DESC` when `q` is absent or blank, and uses the same order to break rank ties. The catalog index covers `(status, created_at, id)`. An empty page returns `200` with `items: []` and `has_more: false`.
 
-## Proposed hybrid search
+## Hybrid search
 
-Run hybrid search inside the Question Service for nonblank `q` on `GET /questions`. PostgreSQL owns question visibility, filters, and response data. Use the title, topic tags, and prompt for both retrieval paths and for ColBERT. Keep the private rubric outside the search inputs.
+Hybrid search is implemented in `src/service/question/search.py` and runs for nonblank `q` on `GET /questions` when `OPENAI_API_KEY` is set. Without the key, the PostgreSQL keyword query handles the search. PostgreSQL owns question visibility, filters, and response data. Use the title, topic tags, and prompt for both retrieval paths and for ColBERT. Keep the private rubric outside the search inputs.
 
 ```mermaid
 flowchart TB
@@ -235,7 +235,7 @@ flowchart TB
     Rerank -->|"Reordered top 20 IDs"| Page
 ```
 
-| Stage | Proposed baseline |
+| Stage | Baseline |
 | --- | --- |
 | BM25 | Use Python BM25S to score the published catalog. Apply the eligible ID set before selecting up to 50 matching questions. Rebuild the index from PostgreSQL after catalog changes in the initial manually maintained corpus. The implemented keyword scorer is PostgreSQL `ts_rank`. [BM25S documentation](https://github.com/xhluca/bm25s) |
 | Dense retrieval | Encode the query with `text-embedding-3-small` and retrieve up to 50 eligible IDs using exact cosine search in pgvector. Use the same model and dimensions for query and question vectors. [OpenAI embeddings guide](https://developers.openai.com/api/docs/guides/embeddings) · [pgvector documentation](https://github.com/pgvector/pgvector) |
@@ -292,7 +292,7 @@ sequenceDiagram
     S-->>R: QuestionPage
 ```
 
-Generate question embeddings in a backfill and refresh individual changed inputs after publication commits. Store the question ID, model identifier, and vector. A question can appear in BM25 once the lexical index includes it, even while its embedding is pending.
+`uv run python -m src.service.question.search` backfills missing embeddings. Each publish also embeds pending questions after it commits. There is no edit endpoint yet, so an edit must delete the question's embedding row to trigger a new one. Store the question ID, model identifier, and vector. A question can appear in BM25 once the lexical index includes it, even while its embedding is pending.
 
 The initial cutoffs are **50 candidates per retriever, 20 reranked, and 10 for first-page evaluation**. The existing API applies `limit` and `offset` to the bounded candidate window, which can contain up to 100 unique IDs before the final eligibility check. A client can request `limit=10` for a ten-result first page. `has_more` describes the remaining eligible results within that window. Blank queries continue through the catalog browse path.
 
@@ -351,7 +351,7 @@ Both read flows use a repository-owned session and eagerly load topics while tha
 - **Details and rubric.** `details` requires at least one example with JSON `input` and `output` and an optional `explanation`. `constraints` is a required list. Example values reject non-finite numbers, strings containing NUL, and strings that cannot be encoded as UTF-8. `rubric` requires `reference_solution`, `expected_time_complexity`, `expected_space_complexity`, `accepted_alternatives`, `common_mistakes`, `edge_cases`, and at least one `hints` entry. Each alternative requires an `approach` and can specify time and space complexity.
 - **Query validation.** `q` is trimmed and limited to 200 characters. Type, difficulty, and topic follow the corresponding publish rules. `limit` defaults to 20 and accepts 1–100. `offset` defaults to 0 and accepts 0–2,147,483,647. Unknown body fields and query parameters produce `422`, as do other validation failures on authorized requests.
 - **Browser auth.** Send the HttpOnly `access_token` cookie. For a separate frontend origin, set `FRONTEND_ORIGIN` and use `credentials: "include"`. `ACCESS_TOKEN_TTL_MINUTES` defaults to 5, capped at the refresh-session deadline. `REFRESH_TOKEN_TTL_DAYS` defaults to 7. Cookies use `SameSite=Lax` and are Secure outside `ENVIRONMENT=development`. Refresh requires `X-CSRF-Protection: 1` on `POST /auth/refresh`.
-- **Persistence.** The feature uses the shared PostgreSQL connection configured in `src/config.py`. There are no Question Service-specific environment variables. Apply Alembic revision `44fb93ac2a16` or a later head that includes it before using these routes.
+- **Persistence.** The feature uses the shared PostgreSQL connection configured in `src/config.py`. `OPENAI_API_KEY` enables hybrid search, and `RERANK_ENABLED` (default `true`) controls ColBERT. Publishing and keyword search need Alembic revision `44fb93ac2a16`. Hybrid search needs `8b2e6f0c91d4` and the pgvector extension.
 
 ### Design choices and tradeoffs
 
@@ -364,8 +364,8 @@ Both read flows use a repository-owned session and eagerly load topics while tha
 
 | Decision | Current baseline | Proposal or question |
 | --- | --- | --- |
-| Hybrid search tuning | PostgreSQL English full-text search and exact filters | Evaluate the proposed BM25, pgvector, and ColBERT pipeline. Tune how many candidates each path returns and how many ColBERT reranks. |
-| Search engine and index | PostgreSQL GIN and `ts_rank` | Start the hybrid prototype with BM25S and exact pgvector search. Evaluate HNSW or a persistent BM25 index if the catalog size, update rate, or latency warrants it. |
+| Hybrid search tuning | BM25S, pgvector, and ColBERT, with PostgreSQL full-text search as the fallback | Evaluate the BM25, pgvector, and ColBERT pipeline. Tune how many candidates each path returns and how many ColBERT reranks. |
+| Search engine and index | In-process BM25S and exact pgvector search | Evaluate HNSW or a persistent BM25 index if the catalog size, update rate, or latency warrants it. |
 | Metadata enrichment | Admin-supplied topic slugs and one question-level difficulty | Decide whether LLM-generated concepts or difficulty tags improve ranking. If adopted, choose review and refresh rules for that derived metadata. |
 | Authoring lifecycle | POST creates a published question with a new UUID | Decide whether to add draft, edit, and archive endpoints, how to refresh derived search data on edits, whether interviews need rubric snapshots, and whether publish needs idempotency. |
 

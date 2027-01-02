@@ -6,3 +6,6 @@ class InvalidPasswordError(ValueError):
 
 class InvalidCredentialsError(Exception):
     """The submitted credentials are invalid."""
+
+class GoogleSignInError(Exception):
+    """Google did not return a usable verified identity."""
