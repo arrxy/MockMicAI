@@ -3,8 +3,8 @@
 This design covers publishing DSA questions, browsing the published catalog, and reading question details in the FastAPI backend. The browser flows describe the API contract for the planned frontend.
 
 - **Implemented.** Admins can publish a question with a private rubric. Signed-in users and admins can browse and search the catalog and read published question details.
-- **Proposed.** Add semantic retrieval and reranking on top of PostgreSQL keyword search. A future interview flow can start from a published question ID and load the rubric on the server.
-- **Open.** Choose search and enrichment methods using relevance and latency measurements. Decide how question edits, rubric revisions, and repeated publish requests should behave.
+- **Proposed.** Combine BM25 and semantic retrieval, merge candidates with reciprocal rank fusion, and rerank the shortlist with ColBERT. A future interview flow can start from a published question ID and load the rubric on the server.
+- **Open.** Tune search cutoffs and decide whether to add metadata enrichment. Decide how question edits, rubric revisions, and repeated publish requests should behave.
 
 ## High-level design
 
@@ -84,7 +84,7 @@ The diagram shows the four tables created by Alembic revision `44fb93ac2a16`. Ea
 | `topics` | The slug is the stable identity. Creating a question inserts any missing slugs and reuses existing rows. |
 | `question_topics` | The composite key prevents duplicate links. The links form a many-to-many relationship. Deleting a question cascades to its links. The index on `(topic_slug, question_id)` supports filtering by topic. |
 
-**Proposed schema change.** Add `question_embeddings` using pgvector, keyed to `questions.id`. Derive embeddings from candidate-facing fields. Choose the embedding model, vector dimensions, indexing strategy, and versioning scheme before writing a migration.
+**Proposed schema change.** Add `question_embeddings` using pgvector, keyed to `questions.id`. The initial design stores one `vector(1536)` per question with its model identifier. Generate vectors from candidate-facing fields with `text-embedding-3-small`. Start with exact cosine search and decide how to backfill a replacement model before introducing model versions.
 
 ## Authorization and browser retry
 
@@ -211,6 +211,93 @@ sequenceDiagram
 
 With a nonempty `q`, PostgreSQL matches `search_vector @@ websearch_to_tsquery('english', q)` and sorts by `ts_rank` descending. The stored vector uses weight A for title, B for topic text, and C for prompt. `ix_questions_search_vector` supports term matching with GIN. The topic filter matches `question_topics.topic_slug` in the same SQL statement. Browse orders by `created_at DESC, id DESC` when `q` is absent or blank, and uses the same order to break rank ties. The catalog index covers `(status, created_at, id)`. An empty page returns `200` with `items: []` and `has_more: false`.
 
+## Proposed hybrid search
+
+Run hybrid search inside the Question Service for nonblank `q` on `GET /questions`. PostgreSQL owns question visibility, filters, and response data. Use the title, topic tags, and prompt for both retrieval paths and for ColBERT. Keep the private rubric outside the search inputs.
+
+```mermaid
+flowchart TB
+    Query["Authorized GET /questions<br/>Query text and catalog filters"]
+    BM25["Lexical retrieval<br/>BM25S in FastAPI"]
+    Dense["Semantic retrieval<br/>OpenAI query embedding and pgvector"]
+    Fuse["Reciprocal rank fusion<br/>Merge by question ID"]
+    Load["Question repository<br/>Load candidate-facing text"]
+    Rerank["ColBERT<br/>Rerank the first 20"]
+    Page["QuestionPage<br/>Paginate the final ranking"]
+
+    Query -->|"Query and eligible question IDs"| BM25
+    Query -->|"Query and eligible question IDs"| Dense
+    BM25 -->|"Up to 50 ranked IDs"| Fuse
+    Dense -->|"Up to 50 ranked IDs"| Fuse
+    Fuse -->|"Top 20 ranked IDs"| Load
+    Load -->|"Question IDs and candidate-facing text"| Rerank
+    Fuse -->|"Remaining IDs in fused order"| Page
+    Rerank -->|"Reordered top 20 IDs"| Page
+```
+
+| Stage | Proposed baseline |
+| --- | --- |
+| BM25 | Use Python BM25S to score the published catalog. Apply the eligible ID set before selecting up to 50 matching questions. Rebuild the index from PostgreSQL after catalog changes in the initial manually maintained corpus. The implemented keyword scorer is PostgreSQL `ts_rank`. [BM25S documentation](https://github.com/xhluca/bm25s) |
+| Dense retrieval | Encode the query with `text-embedding-3-small` and retrieve up to 50 eligible IDs using exact cosine search in pgvector. Use the same model and dimensions for query and question vectors. [OpenAI embeddings guide](https://developers.openai.com/api/docs/guides/embeddings) · [pgvector documentation](https://github.com/pgvector/pgvector) |
+| Fusion | Sum each ID's reciprocal rank contributions, using `1 / (60 + rank)` per list with ranks starting at 1. An ID absent from a list contributes zero for that list. Merge duplicate IDs and break score ties by question ID. [RRF paper](https://cormack.uwaterloo.ca/cormack/cormacksigir09-rrf.pdf) |
+| Reranking | Send the query and the first 20 fused questions' text to ColBERT. It produces token-level embeddings for its own scorer. Use fused order to break ColBERT score ties and append the rest of the fused list in its existing order. [ColBERT documentation](https://github.com/stanford-futuredata/ColBERT) |
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as Question router
+    participant S as Hybrid search module
+    participant B as BM25S
+    participant E as OpenAI Embeddings API
+    participant P as Question repository and PostgreSQL
+    participant C as ColBERT
+
+    R->>S: Authorized nonblank query, filters, limit, and offset
+    S->>P: Load published question IDs matching filters
+    P-->>S: Eligible question IDs
+    par Lexical candidates
+        S->>B: Score query and select matches among eligible IDs
+        B-->>S: Up to 50 ranked IDs or error
+    and Semantic candidates
+        S->>E: Embed query text with text-embedding-3-small
+        alt Query vector available
+            E-->>S: 1536-dimensional query vector
+            S->>P: Rank eligible IDs by exact cosine distance
+            P-->>S: Up to 50 ranked IDs
+        else Embedding unavailable
+            E-->>S: API error or timeout
+        end
+    end
+    alt Both retrieval paths available
+        S->>S: Fuse by ID with reciprocal rank fusion
+        opt At least one fused candidate
+            S->>P: Fetch candidate-facing text for the first 20 IDs
+            P-->>S: Text for eligible candidates
+            S->>C: Rerank shortlist using query and question text
+            alt Rerank succeeds
+                C-->>S: Ranked shortlist IDs
+                S->>S: Append remaining IDs in fused order
+            else Reranker unavailable
+                S->>S: Use fused order
+            end
+            S->>P: Load eligible summaries and topics in final rank order
+            P-->>S: Candidate-facing summaries
+        end
+        S->>S: Apply offset and limit and compute has_more
+    else Lexical or embedding stage unavailable
+        S->>P: Run existing PostgreSQL keyword query with filters and pagination
+        P-->>S: Up to limit plus one published summaries and topics
+        S->>S: Build keyword page and compute has_more
+    end
+    S-->>R: QuestionPage
+```
+
+Generate question embeddings in a backfill and refresh individual changed inputs after publication commits. Store the question ID, model identifier, and vector. A question can appear in BM25 once the lexical index includes it, even while its embedding is pending.
+
+The initial cutoffs are **50 candidates per retriever, 20 reranked, and 10 for first-page evaluation**. The existing API applies `limit` and `offset` to the bounded candidate window, which can contain up to 100 unique IDs before the final eligibility check. A client can request `limit=10` for a ten-result first page. `has_more` describes the remaining eligible results within that window. Blank queries continue through the catalog browse path.
+
+Compare hybrid retrieval with and without ColBERT on the same queries. Measure recall@20 at the reranker input, nDCG@10 on final results, and end-to-end p95 latency including query embedding and ColBERT scoring. Tune the candidate cutoffs using those results.
+
 ## Read question details
 
 ```mermaid
@@ -277,8 +364,8 @@ Both read flows use a repository-owned session and eagerly load topics while tha
 
 | Decision | Current baseline | Proposal or question |
 | --- | --- | --- |
-| Hybrid retrieval | PostgreSQL English full-text search and exact filters | Retrieve keyword and pgvector candidates using the same publication and filter constraints, then merge and rerank. Measure recall, top-result relevance, and latency before choosing model, fusion, and reranking settings. |
-| Search engine and index | PostgreSQL GIN and `ts_rank` | Benchmark pgvector HNSW and PostgreSQL-compatible BM25 as needed. Consider Elasticsearch if measured relevance, scale, or operational needs justify maintaining another index. |
+| Hybrid search tuning | PostgreSQL English full-text search and exact filters | Evaluate the proposed BM25, pgvector, and ColBERT pipeline. Tune how many candidates each path returns and how many ColBERT reranks. |
+| Search engine and index | PostgreSQL GIN and `ts_rank` | Start the hybrid prototype with BM25S and exact pgvector search. Evaluate HNSW or a persistent BM25 index if the catalog size, update rate, or latency warrants it. |
 | Metadata enrichment | Admin-supplied topic slugs and one question-level difficulty | Decide whether LLM-generated concepts or difficulty tags improve ranking. If adopted, choose review and refresh rules for that derived metadata. |
 | Authoring lifecycle | POST creates a published question with a new UUID | Decide whether to add draft, edit, and archive endpoints, how to refresh derived search data on edits, whether interviews need rubric snapshots, and whether publish needs idempotency. |
 
@@ -288,4 +375,6 @@ Both read flows use a repository-owned session and eagerly load topics while tha
 - Publish with existing, new, and repeated topic slugs. Verify one question, one rubric, and one link per unique slug. Force a write failure before commit and check that all changes in the transaction roll back.
 - Verify that browse and detail expose published questions and that both response types omit the rubric. Check `404` for a valid UUID belonging to a missing, draft, or archived question.
 - Verify combined filters, keyword ranking, stable tie ordering, and `has_more` with empty, full, and partial pages. Exercise a blank query and a text query with no matches.
-- If implementing hybrid search, verify that both retrieval paths honor visibility and filters, index only candidate-facing content, and record relevance and latency against the keyword baseline.
+- For hybrid search, verify that both retrievers apply visibility and filters before selecting candidates. Confirm that both indexes and the reranker use candidate-facing content.
+- Verify that fusion deduplicates IDs, ColBERT only reranks its shortlist, and pagination follows the final ranking. Exercise an embedding timeout and a reranker failure.
+- Record recall@20, nDCG@10, and end-to-end p95 latency against the existing keyword baseline. Compare the hybrid ranking with and without ColBERT.
