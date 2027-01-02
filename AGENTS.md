@@ -27,10 +27,10 @@ Use `uv run alembic revision --autogenerate -m "describe change"` for intentiona
 ## Implemented authentication
 
 - `POST /auth/register` creates the user profile and Argon2 password credentials in one transaction. The application uses `username` or `email` for password login. The old `login_id` column was removed through a migration. `users.id` is the internal UUID.
-- `POST /auth/login` sets an `access_token` JWT cookie and an opaque `refresh_token` cookie. Both are HttpOnly. The cookies use Secure outside local development, and the access JWT includes the user ID in `sub`. Verify the signature, issuer, audience, and expiry locally.
+- `POST /auth/login` sets an `access_token` JWT cookie and an opaque `refresh_token` cookie. Both are HttpOnly. The cookies use Secure outside local development. The access JWT carries `sub` (user UUID), `session_id`, `role`, and `exp`. Verify the signature, issuer, audience, and expiry locally.
 - `POST /auth/refresh` reads the refresh cookie and requires `X-CSRF-Protection: 1`. Each successful refresh issues a new access JWT and rotates the refresh token. The replacement refresh token keeps the original session deadline.
 - `ACCESS_TOKEN_TTL_MINUTES` defaults to 5 and `REFRESH_TOKEN_TTL_DAYS` defaults to 7. Access JWT expiry is capped at the refresh deadline. Postgres stores the current refresh token hash in `auth_sessions` and spent hashes in `used_refresh_tokens`. Reusing a spent token revokes that refresh session.
-- HTTP auth middleware verifies the access cookie and sets `request.state.user_id`. `GET /auth/me` uses `CurrentUser` to load the signed-in account and return its `user_id` and `role`.
+- HTTP auth middleware verifies the access cookie and sets `request.state.user_id`. `GET /auth/me` returns the verified `user_id` and `role` from `CurrentUser` without an account lookup for new tokens. Older access tokens without session and role claims use the account lookup until they expire.
 - For browser calls across frontend and backend origins, configure `FRONTEND_ORIGIN` and send `credentials: "include"`. The frontend should send one refresh request at a time, retry the protected request after a successful refresh, and clear its signed-in state if refresh is rejected.
 - Google sign-in is planned. The auth model has `google_sub` for the verified Google account identifier. The Google sign-in callback is still pending.
 
@@ -38,7 +38,7 @@ Use `uv run alembic revision --autogenerate -m "describe change"` for intentiona
 
 - `users.role` is required and accepts `user` or `admin`. The migration assigns `user` to existing accounts, and public registration uses the same default. A database operator can promote a specific account with `UPDATE users SET role = 'admin' WHERE id = '<user UUID>';`.
 - Import `role_checked_route` from `src.service.authentication.middleware`. Use `APIRouter(route_class=role_checked_route(UserRole.ADMIN))` for admin-only routes, `role_checked_route(UserRole.USER)` for user-only routes, or pass both roles for shared routes. The role middleware runs after route matching and before the endpoint handler. `GET /auth/me` uses the shared policy. Registration, login, and refresh remain on the public auth router.
-- Use `CurrentUser` to access the signed-in account inside an endpoint. `Depends(require_roles(...))` also supports checks on individual routes. The middleware and dependencies share the account from Postgres for the duration of one request, so a role change takes effect on the next request with the existing access cookie.
+- Use `CurrentUser` to get the verified user UUID, role, and session ID. `Depends(require_roles(...))` also supports checks on individual routes. Role checks use the role in the access JWT. Login and refresh read the current role from Postgres when issuing a JWT. A role change or account deletion can take up to the access JWT's remaining lifetime to take effect on protected routes.
 - Authentication failures return `401`. A signed-in account with a role outside the allowed list receives `403`. Check interview ownership separately before returning data or allowing voice setup.
 
 ## Implemented question service

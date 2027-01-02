@@ -10,7 +10,7 @@ flowchart TB
 
     subgraph FastAPI["MockMicAI FastAPI backend"]
         Login["Register or sign in<br/>Argon2 password credentials"]
-        Access{"Access JWT and role checks"}
+        Access{"Verify access JWT and check signed role"}
         Refresh["Refresh session<br/>Check CSRF header and rotate refresh token"]
     end
 
@@ -27,10 +27,11 @@ flowchart TB
     Access -->|"401 · Browser sends refresh request"| Refresh
     Refresh -->|"New cookies · Browser retries once"| Browser
     Refresh -->|"Refresh rejected"| SignIn
-    FastAPI -->|"Read and write through repositories"| DB
+    Login -->|"Read credentials and role · Create session"| DB
+    Refresh -->|"Read role · Rotate session token"| DB
 ```
 
-FastAPI verifies the access JWT locally, then loads the account for protected routes that use role checks. PostgreSQL holds the durable refresh-session state.
+FastAPI verifies the access JWT and checks its signed role locally. PostgreSQL holds the durable refresh-session state and supplies the current role on login and refresh.
 
 ## Table relationships
 
@@ -94,7 +95,7 @@ sequenceDiagram
     A-->>B: 201 with user_id, username, email
 
     B->>A: POST /auth/login with username or email, and password
-    A->>P: Load account credentials
+    A->>P: Load account credentials and current role
     A->>A: Verify password and generate tokens
     A->>P: Create auth_sessions row with refresh hash and deadline
     P-->>A: Commit session
@@ -115,16 +116,16 @@ sequenceDiagram
     B->>A: GET /auth/me with access cookie
     A->>A: Verify JWT signature, issuer, audience and expiry
     alt Valid access JWT
-        A->>P: Look up account using UUID from JWT sub
-        P-->>A: Account and current role, if found
-        A-->>B: 200 with user_id and role, or 401 if missing
+        A->>A: Read user ID and role from verified claims
+        A-->>B: 200 with user_id and role
     else Missing or invalid access JWT
         A-->>B: 401
         B->>A: POST /auth/refresh with refresh cookie and X-CSRF-Protection header
         alt CSRF header missing or incorrect
             A-->>B: 403
         else Header and refresh cookie received
-            A->>P: Lock refresh session row and check the submitted token hash
+            A->>P: Lock refresh session row and load current role
+            A->>A: Check the submitted token hash
             alt Current token and active session
                 A->>P: Save spent hash and replace current hash in one transaction
                 P-->>A: Commit rotation with original expiry
@@ -143,8 +144,9 @@ sequenceDiagram
 ```
 
 - `GET /auth/me` permits both roles. Other routers can restrict roles and return `403` when the signed-in account lacks permission.
+- Older access JWTs without `session_id` and `role` use the account lookup until they expire.
 - Refresh requires `X-CSRF-Protection: 1`. The client shares one in-flight refresh request across concurrent API calls, retries a protected request at most once, and clears signed-in state if refresh is rejected.
-- Refresh revocation blocks subsequent refresh requests for that session. An already issued access JWT remains usable until expiry if the account and role checks still pass.
+- An issued access JWT can keep access until its expiry after a role change, account deletion, or refresh-session revocation. Login and refresh issue tokens with the current role, and revoked sessions cannot refresh.
 
 ## Browser and token contract
 
@@ -152,11 +154,22 @@ sequenceDiagram
 | --- | --- | --- |
 | Name | `access_token` | `refresh_token` |
 | Purpose | Authenticate protected requests | Renew the access JWT and rotate the refresh token |
-| Format | Signed JWT with the user UUID in `sub` | Opaque to the browser |
+| Format | Signed JWT with `sub`, `session_id`, `role`, and `exp` | Opaque to the browser |
 | Default lifetime | 5 minutes, capped at the session deadline | 7 days from login, with the same deadline after rotation |
 | Cookie path | `/` | `/auth/refresh` |
 
 Both cookies are `HttpOnly` and `SameSite=Lax`. The backend sets `Secure` outside `ENVIRONMENT=development`. For browser calls from a separate frontend origin, configure `FRONTEND_ORIGIN` and use `credentials: "include"`.
+
+### Access JWT claims
+
+| Field | JWT claim | Value |
+| --- | --- | --- |
+| User ID (`userId`) | `sub` | Internal account UUID from `users.id` |
+| Session ID | `session_id` | Refresh-session UUID from `auth_sessions.session_id` |
+| Role | `role` | Account role at issuance, either `user` or `admin` |
+| Expiry | `exp` | Expiration timestamp, capped at the refresh-session deadline |
+
+The JWT also carries `iat`, `iss`, and `aud`. Protected routes read the user ID and role from the verified JWT.
 
 ## Sketch decisions before coding
 
@@ -164,7 +177,7 @@ Both cookies are `HttpOnly` and `SameSite=Lax`. The backend sets `Secure` outsid
 | --- | --- | --- |
 | Google sign-in | The schema has a nullable, unique `google_sub`. | Add Google sign-in and link the verified Google account ID to the internal user UUID. |
 | Active sessions | Each login opens a session in PostgreSQL. A user can have several concurrent sessions. | Keep one active session per user and cache its ID and status in Redis. Decide which store enforces the rule. |
-| Access JWT | Identifies the user via `sub`. Protected requests verify the JWT and consult the account for role checks. | Add the session ID. Decide whether replacing a session immediately invalidates its existing access JWTs. |
+| Access JWT | Includes `session_id` and `role`. Protected routes verify the JWT and use its signed role. | Decide whether replacing a session should immediately invalidate its existing access JWTs. |
 | Expiry and retention | The refresh session defaults to 7 days. Spent hashes have no independent TTL column. | Use a 30-day session and 7-day spent-token retention. Decide how long replay detection should remain effective before choosing the retention policy. |
 | Session metadata | Session ID, user ID, current hash, creation, expiry, and revocation. | Consider IP, device, browser, time zone, and update time. |
 

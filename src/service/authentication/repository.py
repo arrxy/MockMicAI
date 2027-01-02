@@ -4,6 +4,7 @@ from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import contains_eager, joinedload
 
 from src.db.connection import SessionLocal
 from src.service.authentication.errors import DuplicateAccountError
@@ -34,7 +35,12 @@ async def get_login_credentials(
     email: str | None,
 ) -> UserAuth | None:
     criterion = User.username == username if username is not None else User.email == email
-    statement = select(UserAuth).join(UserAuth.user).where(criterion)
+    statement = (
+        select(UserAuth)
+        .join(UserAuth.user)
+        .options(contains_eager(UserAuth.user).load_only(User.role))
+        .where(criterion)
+    )
 
     async with SessionLocal() as session:
         return await session.scalar(statement)
@@ -57,8 +63,14 @@ async def create_auth_session(
 async def rotate_refresh_token(
     *, session_id: UUID, old_hash: str, new_hash: str
 ) -> AuthSession | None:
+    statement = (
+        select(AuthSession)
+        .options(joinedload(AuthSession.user, innerjoin=True).load_only(User.role))
+        .where(AuthSession.session_id == session_id)
+        .with_for_update(of=AuthSession)
+    )
     async with SessionLocal.begin() as session:
-        auth_session = await session.get(AuthSession, session_id, with_for_update=True)
+        auth_session = await session.scalar(statement)
         now = datetime.now(UTC)
         if (
             auth_session is None

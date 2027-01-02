@@ -9,7 +9,7 @@ from starlette.responses import Response
 
 from src.service.authentication.authorization import get_current_user, require_roles
 from src.service.authentication.authorization import require_user_id as require_user_id
-from src.service.authentication.tokens import read_access_token
+from src.service.authentication.tokens import AuthenticatedUser, read_access_token
 from src.service.user.models import UserRole
 
 
@@ -17,11 +17,17 @@ async def resolve_request_user(
         request: Request, call_next: RequestResponseEndpoint
 ) -> Response:
     request.state.user_id = None
+    request.state.current_user = None
     token = request.cookies.get("access_token")
 
     if token:
         try:
-            request.state.user_id = read_access_token(token)
+            identity = read_access_token(token)
+            if isinstance(identity, AuthenticatedUser):
+                request.state.current_user = identity
+                request.state.user_id = identity.id
+            else:
+                request.state.user_id = identity
         except (InvalidTokenError, ValueError):
             pass  # Protected routes will reject this request.
 

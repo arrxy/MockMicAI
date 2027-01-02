@@ -70,7 +70,12 @@ async def login_user(
     session_id = uuid4()
     refresh_token = f"{session_id}.{token_urlsafe(32)}"
     refresh_expires_at = datetime.now(UTC) + settings.refresh_token_ttl
-    access_token, access_expires_at = issue_access_token(user_id, refresh_expires_at)
+    access_token, access_expires_at = issue_access_token(
+        user_id=user_id,
+        session_id=session_id,
+        role=credentials.user.role,
+        refresh_expires_at=refresh_expires_at,
+    )
 
     await create_auth_session(
         session_id=session_id,
@@ -105,7 +110,10 @@ async def refresh_login(refresh_token: str) -> LoginResult:
         raise InvalidCredentialsError("Invalid refresh token.")
 
     access_token, access_expires_at = issue_access_token(
-        auth_session.user_id, auth_session.expires_at
+        user_id=auth_session.user_id,
+        session_id=auth_session.session_id,
+        role=auth_session.user.role,
+        refresh_expires_at=auth_session.expires_at,
     )
     return LoginResult(
         user_id=auth_session.user_id,
